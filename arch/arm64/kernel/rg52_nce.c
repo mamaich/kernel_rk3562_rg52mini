@@ -31,6 +31,7 @@
  */
 
 #include <linux/compat.h>
+#include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/hrtimer.h>
 #include <linux/init.h>
@@ -159,8 +160,17 @@ static void nce_counter_take(struct nce_slot *s, int fd)
 		nce_counter_drop(s);
 		return;
 	}
-	if (s->counter_file && fd == s->counter_fd)
-		return;
+	if (s->counter_file && fd == s->counter_fd) {
+		bool same;
+
+		/* (the same number names another file once the process closed it and opened
+		 * another) */
+		rcu_read_lock();
+		same = fcheck(fd) == s->counter_file;
+		rcu_read_unlock();
+		if (same)
+			return;
+	}
 	nce_counter_drop(s);
 	file = perf_event_get(fd);
 	if (IS_ERR(file))
