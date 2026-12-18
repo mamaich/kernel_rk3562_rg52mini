@@ -57,6 +57,7 @@
 #include <asm/mte.h>
 #include <asm/processor.h>
 #include <asm/pointer_auth.h>
+#include <asm/rg52_nce.h>
 #include <asm/stacktrace.h>
 
 #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
@@ -424,6 +425,7 @@ void flush_thread(void)
 
 void release_thread(struct task_struct *dead_task)
 {
+	rg52_nce_release(dead_task);
 }
 
 void arch_release_task_struct(struct task_struct *tsk)
@@ -534,6 +536,9 @@ static void tls_thread_switch(struct task_struct *next)
 
 	if (is_compat_thread(task_thread_info(next)))
 		write_sysreg(next->thread.uw.tp_value, tpidrro_el0);
+	else if (test_ti_thread_flag(task_thread_info(next), TIF_NCE))
+		/* RG52: the guest's read-only thread register (rg52_nce.c) */
+		write_sysreg(next->thread.uw.tp2_value, tpidrro_el0);
 	else if (!arm64_kernel_unmapped_at_el0())
 		write_sysreg(0, tpidrro_el0);
 

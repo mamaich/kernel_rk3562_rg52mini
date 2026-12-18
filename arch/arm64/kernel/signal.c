@@ -32,6 +32,7 @@
 #include <asm/syscall.h>
 #include <asm/signal32.h>
 #include <asm/traps.h>
+#include <asm/rg52_nce.h>
 #include <asm/vdso.h>
 
 /*
@@ -928,6 +929,12 @@ asmlinkage void do_notify_resume(struct pt_regs *regs,
 			schedule();
 		} else {
 			local_daif_restore(DAIF_PROCCTX);
+
+#ifdef CONFIG_COMPAT
+			/* RG52: the guest of a 64-bit thread stops before a signal or when asked */
+			if (test_thread_flag(TIF_NCE))
+				rg52_nce_resume(regs);
+#endif
 
 			if (thread_flags & _TIF_UPROBE)
 				uprobe_notify_resume(regs);

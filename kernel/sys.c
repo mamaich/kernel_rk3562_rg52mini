@@ -73,6 +73,9 @@
 #include <linux/uaccess.h>
 #include <asm/io.h>
 #include <asm/unistd.h>
+#ifdef CONFIG_ARM64
+#include <asm/rg52_nce.h>
+#endif
 
 #include "uid16.h"
 
@@ -2719,6 +2722,15 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 
 		error = (current->flags & PR_IO_FLUSHER) == PR_IO_FLUSHER;
 		break;
+#ifdef CONFIG_ARM64
+	case PR_RG52_NCE_VERSION:
+	case PR_RG52_NCE_RUN:
+	case PR_RG52_NCE_KICK:
+	case PR_RG52_NCE_RUN2:
+		/* RG52: a guest's 32-bit code in a 64-bit thread (arch/arm64/kernel/rg52_nce.c) */
+		error = rg52_nce_prctl(option, arg2, arg3, arg4, arg5);
+		break;
+#endif
 	default:
 		error = -EINVAL;
 		break;

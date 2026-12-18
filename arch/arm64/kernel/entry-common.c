@@ -15,6 +15,7 @@
 #include <asm/exception.h>
 #include <asm/kprobes.h>
 #include <asm/mmu.h>
+#include <asm/rg52_nce.h>
 #include <asm/sysreg.h>
 
 /*
@@ -431,9 +432,22 @@ static void noinstr el0_svc_compat(struct pt_regs *regs)
 	do_el0_svc_compat(regs);
 }
 
+/* RG52: the SVC of a guest a 64-bit thread runs (rg52_nce.c) ends the guest's run */
+static void noinstr el0_svc_nce(struct pt_regs *regs, unsigned long esr)
+{
+	enter_from_user_mode();
+	local_daif_restore(DAIF_PROCCTX);
+	rg52_nce_svc(regs, esr);
+}
+
 asmlinkage void noinstr el0_sync_compat_handler(struct pt_regs *regs)
 {
 	unsigned long esr = read_sysreg(esr_el1);
+
+	if (unlikely(test_thread_flag(TIF_NCE)) && ESR_ELx_EC(esr) == ESR_ELx_EC_SVC32) {
+		el0_svc_nce(regs, esr);
+		return;
+	}
 
 	switch (ESR_ELx_EC(esr)) {
 	case ESR_ELx_EC_SVC32:

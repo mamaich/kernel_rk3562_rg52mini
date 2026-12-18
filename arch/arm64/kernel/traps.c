@@ -44,6 +44,7 @@
 #include <asm/stacktrace.h>
 #include <asm/exception.h>
 #include <asm/system_misc.h>
+#include <asm/rg52_nce.h>
 #include <asm/sysreg.h>
 
 #include <trace/hooks/traps.h>
@@ -183,6 +184,11 @@ static void arm64_show_signal(int signo, const char *str)
 void arm64_force_sig_fault(int signo, int code, unsigned long far,
 			   const char *str)
 {
+#ifdef CONFIG_COMPAT
+	/* RG52: what the guest of a 64-bit thread raises stops the guest (rg52_nce.c) */
+	if (unlikely(test_thread_flag(TIF_NCE)) && rg52_nce_signal(signo, far))
+		return;
+#endif
 	arm64_show_signal(signo, str);
 	if (signo == SIGKILL)
 		force_sig(SIGKILL);
