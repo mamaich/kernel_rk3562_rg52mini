@@ -41,6 +41,10 @@ upstream Linux history.
 Everything below is confined to the board DTS and the AIC8800 driver; no other
 kernel source is touched. Verified on hardware (board revision B, `hw=14`).
 
+### Native 3DS CPU (RG52 NCE)
+
+`arch/arm64/kernel/rg52_nce.c`, `arch/arm64/include/asm/rg52_nce.h`, and small hooks in `entry-common.c`, `traps.c`, `signal.c`, `process.c` and `kernel/sys.c`: a thread of a 64-bit process runs 32-bit ARM code, the emulated 3DS CPU's, on the CPU through `prctl` (azahar-nano's "native CPU in process" mode). How to carry it to another kernel, the interface that must not change, and how to test it: [`tools/testing/rg52_nce/PORTING.md`](tools/testing/rg52_nce/PORTING.md).
+
 ### Device tree — `arch/arm64/boot/dts/rockchip/rk3562-rg52mini.dts`
 
 | Change | Why |
