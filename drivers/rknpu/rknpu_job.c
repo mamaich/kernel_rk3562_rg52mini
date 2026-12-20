@@ -629,28 +629,33 @@ static void rknpu_job_abort(struct rknpu_job *job)
 	/*
 	 * dArkOS: a core whose interrupt handler had the job (irq_entry set) was
 	 * left pointing at it above. The handler works on the job with irq_lock
-	 * dropped, so it may still be running: let it finish before the job is
-	 * freed, then take the core off the job if it still points at it (the
-	 * handler's error path leaves it so). Otherwise the core kept a freed job:
-	 * the busy timer wrote into it every second, nothing was committed again
-	 * and NPU UPSCALE stopped until a reboot (the review of 2026-11-28).
+	 * dropped, so it may still be running: let it finish, then take the core
+	 * off the job if it still points at it (the handler's error path, and a
+	 * job committed in parts, leave it so). Otherwise the core kept a freed
+	 * job: the busy timer wrote into it every second, nothing was committed
+	 * again and NPU UPSCALE stopped until a reboot (the review of 2026-11-28).
+	 *
+	 * The core's interrupt stays off from the wait to the clear: with only a
+	 * synchronize_irq() before the clear, an interrupt that came between the
+	 * two found the core still pointing at the job and worked on it while it
+	 * was freed below (the review of 2026-12-20). One that comes after the
+	 * clear finds no job.
 	 */
-	for (i = 0; i < rknpu_dev->config->num_irqs; i++)
-		if ((job->args->core_mask & rknpu_core_mask(i)) &&
-		    rknpu_dev->irq[i] > 0)
-			synchronize_irq(rknpu_dev->irq[i]);
-	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
 	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
-		if (job->args->core_mask & rknpu_core_mask(i)) {
-			subcore_data = &rknpu_dev->subcore_datas[i];
-			if (job == subcore_data->job) {
-				subcore_data->job = NULL;
-				subcore_data->task_num -=
-					rknpu_get_task_number(job, i);
-			}
+		if (!(job->args->core_mask & rknpu_core_mask(i)))
+			continue;
+		if (rknpu_dev->irq[i] > 0)
+			disable_irq(rknpu_dev->irq[i]);
+		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+		subcore_data = &rknpu_dev->subcore_datas[i];
+		if (job == subcore_data->job) {
+			subcore_data->job = NULL;
+			subcore_data->task_num -= rknpu_get_task_number(job, i);
 		}
+		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+		if (rknpu_dev->irq[i] > 0)
+			enable_irq(rknpu_dev->irq[i]);
 	}
-	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
 
 	if (job->ret == -ETIMEDOUT) {
 		LOG_ERROR("job timeout, flags: %#x:\n", job->flags);
@@ -876,6 +881,8 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
 		if (!in_fence) {
 			LOG_ERROR("invalid fence in fd, fd: %d\n",
 				  args->fence_fd);
+			/* dArkOS: the job and the task object's reference it holds */
+			rknpu_job_free(job);
 			return -EINVAL;
 		}
 		args->fence_fd = -1;
@@ -895,6 +902,7 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
 				LOG_ERROR("Error (%d) waiting for fence!\n",
 					  ret);
 
+			rknpu_job_free(job);
 			return ret;
 		}
 #else
