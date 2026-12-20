@@ -28,6 +28,11 @@
  *    tls_thread_switch into tp_value as for any task); the thread's own TPIDR_EL0 is kept in
  *    the slot and put back at the exit.
  *  - pt_regs hold the guest's registers: the thread's are in the slot.
+ *
+ * The slot (thread.rg52_nce) is the thread's own, made at its first run and freed at its exec
+ * (flush_thread) or end (release_thread); a new thread starts without one and without TIF_NCE
+ * (copy_thread). Kicks and the budget's end are bits of thread.rg52_nce_flags, so a kick to a
+ * thread that has not run a guest yet is kept for its first run.
  */
 
 #include <linux/compat.h>
@@ -41,7 +46,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/signal.h>
-#include <linux/spinlock.h>
+#include <linux/slab.h>
 #include <linux/tracehook.h>
 #include <linux/uaccess.h>
 
@@ -50,24 +55,21 @@
 #include <asm/rg52_nce.h>
 #include <asm/sysreg.h>
 
-#define NCE_SLOTS 16
-
-/* bits of nce_slot.flags */
+/* bits of thread.rg52_nce_flags: a kick needs no slot (one before the first run is kept) */
 #define NCE_BUDGET_OVER	0
 #define NCE_KICKED	1
 
 /* What the CPU state of a guest may hold: N Z C V Q, IT[1:0], GE, IT[7:2], T */
 #define NCE_CPSR_KEPT	0xfe0ffc20u
 
-struct nce_slot {
-	/* the thread, NULL when the slot is free */
+/* What a thread keeps for its guest (thread.rg52_nce), from its first run to its exec or end */
+struct rg52_nce_slot {
 	struct task_struct *task;
 	struct rg52_nce_run __user *run;
 	/* the thread's own registers while its guest runs */
 	struct user_pt_regs host;
 	u64 host_tpidr;
 	struct hrtimer timer;
-	unsigned long flags;
 	/* an exit a signal of the guest's asked for, made on the way back to user mode */
 	u32 pending;
 	u32 pending_value;
@@ -84,65 +86,43 @@ struct nce_slot {
 	u64 count_from;
 };
 
-static struct nce_slot nce_slots[NCE_SLOTS];
-static DEFINE_SPINLOCK(nce_lock);
+/* A bit for the thread's guest: it stops on the way back to user mode (rg52_nce_resume) */
+static void nce_notify(struct task_struct *task, int bit)
+{
+	set_bit(bit, &task->thread.rg52_nce_flags);
+	/* (seen by rg52_nce_recheck once it sees TIF_NOTIFY_RESUME cleared) */
+	smp_mb__after_atomic();
+	set_notify_resume(task);
+}
 
 static enum hrtimer_restart nce_budget_over(struct hrtimer *timer)
 {
-	struct nce_slot *s = container_of(timer, struct nce_slot, timer);
-	struct task_struct *task = READ_ONCE(s->task);
+	struct rg52_nce_slot *s = container_of(timer, struct rg52_nce_slot, timer);
 
-	set_bit(NCE_BUDGET_OVER, &s->flags);
-	if (task)
-		set_notify_resume(task);
+	/* (the timer is cancelled before the slot goes: the task is there) */
+	nce_notify(s->task, NCE_BUDGET_OVER);
 	return HRTIMER_NORESTART;
 }
 
-static int __init nce_init(void)
+/* The slot of the current thread, made at its first run */
+static struct rg52_nce_slot *nce_slot_get(void)
 {
-	int i;
-
-	for (i = 0; i < NCE_SLOTS; i++) {
-		hrtimer_init(&nce_slots[i].timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-		nce_slots[i].timer.function = nce_budget_over;
-	}
-	return 0;
-}
-core_initcall(nce_init);
-
-static struct nce_slot *nce_slot_of(struct task_struct *task)
-{
-	int i;
-
-	for (i = 0; i < NCE_SLOTS; i++)
-		if (READ_ONCE(nce_slots[i].task) == task)
-			return &nce_slots[i];
-	return NULL;
-}
-
-static struct nce_slot *nce_slot_get(void)
-{
-	struct nce_slot *s = nce_slot_of(current);
-	int i;
+	struct rg52_nce_slot *s = current->thread.rg52_nce;
 
 	if (s)
 		return s;
-	spin_lock(&nce_lock);
-	for (i = 0; i < NCE_SLOTS; i++) {
-		if (!nce_slots[i].task) {
-			s = &nce_slots[i];
-			s->flags = 0;
-			s->pending = 0;
-			s->counter_fd = -1;
-			WRITE_ONCE(s->task, current);
-			break;
-		}
-	}
-	spin_unlock(&nce_lock);
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return NULL;
+	s->task = current;
+	s->counter_fd = -1;
+	hrtimer_init(&s->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	s->timer.function = nce_budget_over;
+	current->thread.rg52_nce = s;
 	return s;
 }
 
-static void nce_counter_drop(struct nce_slot *s)
+static void nce_counter_drop(struct rg52_nce_slot *s)
 {
 	if (s->counter_file)
 		fput(s->counter_file);
@@ -152,7 +132,7 @@ static void nce_counter_drop(struct nce_slot *s)
 }
 
 /* The counter the run block names, kept from one run to the next while it is the same fd */
-static void nce_counter_take(struct nce_slot *s, int fd)
+static void nce_counter_take(struct rg52_nce_slot *s, int fd)
 {
 	struct file *file;
 
@@ -181,7 +161,7 @@ static void nce_counter_take(struct nce_slot *s, int fd)
 }
 
 /* The counter's value (0 without one; one that cannot be read here is given up) */
-static u64 nce_counter_read(struct nce_slot *s)
+static u64 nce_counter_read(struct rg52_nce_slot *s)
 {
 	u64 value = 0;
 
@@ -212,25 +192,68 @@ static bool nce_cond_holds(u32 cond, u64 pstate)
 	return (cond & 1) ? !r : r;
 }
 
-/* The thread is gone (release_thread): its slot is free again. */
+/* The thread is gone (release_thread), or execs (rg52_nce_exec): its slot goes. */
 void rg52_nce_release(struct task_struct *task)
 {
-	struct nce_slot *s = nce_slot_of(task);
+	struct rg52_nce_slot *s = task->thread.rg52_nce;
 
 	if (!s)
 		return;
+	task->thread.rg52_nce = NULL;
 	hrtimer_cancel(&s->timer);
 	nce_counter_drop(s);
-	spin_lock(&nce_lock);
-	WRITE_ONCE(s->task, NULL);
-	spin_unlock(&nce_lock);
+	kfree(s);
+}
+
+/* copy_thread: the new thread's copy of thread_struct is the parent's */
+void rg52_nce_fork(struct task_struct *p)
+{
+	clear_tsk_thread_flag(p, TIF_NCE);
+	p->thread.rg52_nce = NULL;
+	p->thread.rg52_nce_flags = 0;
+}
+
+/*
+ * flush_thread, at an exec: no guest and no slot go into the new program (a thread back in
+ * 64-bit state with TIF_NCE set, by a debugger, could otherwise have its old registers loaded
+ * into it by the next exit). tls_thread_flush puts the thread registers right after this.
+ */
+void rg52_nce_exec(void)
+{
+	if (test_thread_flag(TIF_NCE)) {
+		/* (the guest's read-only thread register: tls_thread_flush leaves it for a 64-bit task) */
+		preempt_disable();
+		clear_thread_flag(TIF_NCE);
+		current->thread.uw.tp2_value = 0;
+		write_sysreg(0, tpidrro_el0);
+		preempt_enable();
+	}
+	current->thread.rg52_nce_flags = 0;
+	rg52_nce_release(current);
+}
+
+/*
+ * TIF_NCE set in a thread that is in 64-bit state (a debugger wrote its registers while it
+ * was stopped in the guest): no guest any more. The registers stay the debugger's; the thread
+ * gets its own TPIDR_EL0 back. Process context, interrupts on.
+ */
+static void nce_drop(struct rg52_nce_slot *s)
+{
+	hrtimer_try_to_cancel(&s->timer);
+	s->pending = 0;
+	preempt_disable();
+	write_sysreg(s->host_tpidr, tpidr_el0);
+	current->thread.uw.tp_value = s->host_tpidr;
+	write_sysreg(0, tpidrro_el0);
+	clear_thread_flag(TIF_NCE);
+	preempt_enable();
 }
 
 /*
  * Back to the thread: the guest's registers to the run block, the thread's own to pt_regs,
  * prctl's result `reason`. Process context, interrupts on.
  */
-static void nce_leave(struct pt_regs *regs, struct nce_slot *s, u32 reason, u32 value,
+static void nce_leave(struct pt_regs *regs, struct rg52_nce_slot *s, u32 reason, u32 value,
 		      u64 esr, u64 far)
 {
 	struct rg52_nce_run out;
@@ -278,7 +301,8 @@ static long nce_run(struct rg52_nce_run __user *run, bool v2)
 {
 	struct pt_regs *regs = current_pt_regs();
 	struct rg52_nce_run in;
-	struct nce_slot *s;
+	struct rg52_nce_slot *s;
+	unsigned long *flags = &current->thread.rg52_nce_flags;
 	u32 pc;
 	int i;
 
@@ -290,11 +314,11 @@ static long nce_run(struct rg52_nce_run __user *run, bool v2)
 		return -EFAULT;
 	s = nce_slot_get();
 	if (!s)
-		return -EBUSY;
+		return -ENOMEM;
 	/* (the last run's timer, if it was still on its way) */
 	hrtimer_cancel(&s->timer);
-	clear_bit(NCE_BUDGET_OVER, &s->flags);
-	if (test_and_clear_bit(NCE_KICKED, &s->flags))
+	clear_bit(NCE_BUDGET_OVER, flags);
+	if (test_and_clear_bit(NCE_KICKED, flags))
 		return RG52_NCE_EXIT_KICK;
 
 	memcpy(s->host.regs, regs->regs, sizeof(s->host.regs));
@@ -333,23 +357,17 @@ static long nce_run(struct rg52_nce_run __user *run, bool v2)
 	return in.r[0];
 }
 
+/* Kept for the thread whether its guest runs or not: a run that starts after it ends at once */
 static long nce_kick(pid_t tid)
 {
 	struct task_struct *task;
-	struct nce_slot *s;
 	long ret = -ESRCH;
 
 	rcu_read_lock();
 	task = find_task_by_vpid(tid);
 	if (task && same_thread_group(task, current)) {
 		ret = 0;
-		spin_lock(&nce_lock);
-		s = nce_slot_of(task);
-		if (s) {
-			set_bit(NCE_KICKED, &s->flags);
-			set_notify_resume(task);
-		}
-		spin_unlock(&nce_lock);
+		nce_notify(task, NCE_KICKED);
 	}
 	rcu_read_unlock();
 	return ret;
@@ -374,7 +392,7 @@ long rg52_nce_prctl(int option, unsigned long arg2, unsigned long arg3,
 /* An SVC of the guest's (el0_sync_compat_handler, interrupts on) */
 void rg52_nce_svc(struct pt_regs *regs, unsigned long esr)
 {
-	struct nce_slot *s = nce_slot_of(current);
+	struct rg52_nce_slot *s = current->thread.rg52_nce;
 
 	if (WARN_ON_ONCE(!s)) {
 		clear_thread_flag(TIF_NCE);
@@ -391,13 +409,14 @@ void rg52_nce_svc(struct pt_regs *regs, unsigned long esr)
 bool rg52_nce_signal(int signo, unsigned long far)
 {
 	struct pt_regs *regs = current_pt_regs();
-	struct nce_slot *s = nce_slot_of(current);
+	struct rg52_nce_slot *s = current->thread.rg52_nce;
 
 	if (signo == SIGKILL || !s || !compat_user_mode(regs))
 		return false;
 	s->pending = (signo == SIGSEGV || signo == SIGBUS) ? RG52_NCE_EXIT_FAULT :
 							     RG52_NCE_EXIT_OTHER;
 	s->pending_value = signo;
+	/* (a breakpoint's too: do_debug_exception sets it for a thread whose guest runs) */
 	s->pending_esr = current->thread.fault_code;
 	s->pending_far = far;
 	set_thread_flag(TIF_NOTIFY_RESUME);
@@ -407,12 +426,17 @@ bool rg52_nce_signal(int signo, unsigned long far)
 /* do_notify_resume, interrupts on: whether the guest is to stop before it runs on */
 void rg52_nce_resume(struct pt_regs *regs)
 {
-	struct nce_slot *s = nce_slot_of(current);
+	struct rg52_nce_slot *s = current->thread.rg52_nce;
+	unsigned long *flags = &current->thread.rg52_nce_flags;
 	u32 reason = 0;
 
 	if (WARN_ON_ONCE(!s)) {
 		clear_thread_flag(TIF_NCE);
 		force_sig(SIGKILL);
+		return;
+	}
+	if (!compat_user_mode(regs)) {
+		nce_drop(s);
 		return;
 	}
 	if (s->pending == RG52_NCE_EXIT_OTHER && s->pending_value == SIGTRAP &&
@@ -435,10 +459,23 @@ void rg52_nce_resume(struct pt_regs *regs)
 	}
 	if (test_thread_flag(TIF_SIGPENDING) || test_thread_flag(TIF_NOTIFY_SIGNAL))
 		reason = RG52_NCE_EXIT_SIGNAL;
-	else if (test_and_clear_bit(NCE_KICKED, &s->flags))
+	else if (test_and_clear_bit(NCE_KICKED, flags))
 		reason = RG52_NCE_EXIT_KICK;
-	else if (test_and_clear_bit(NCE_BUDGET_OVER, &s->flags))
+	else if (test_and_clear_bit(NCE_BUDGET_OVER, flags))
 		reason = RG52_NCE_EXIT_BUDGET;
 	if (reason)
 		nce_leave(regs, s, reason, 0, 0, 0);
+}
+
+/*
+ * do_notify_resume, after tracehook_notify_resume cleared TIF_NOTIFY_RESUME: a kick or the
+ * budget's end that came between rg52_nce_resume's look and that clear would be lost (the
+ * timer does not restart), so TIF_NOTIFY_RESUME goes back on and the loop comes round again.
+ */
+void rg52_nce_recheck(void)
+{
+	unsigned long *flags = &current->thread.rg52_nce_flags;
+
+	if (test_bit(NCE_KICKED, flags) || test_bit(NCE_BUDGET_OVER, flags))
+		set_thread_flag(TIF_NOTIFY_RESUME);
 }

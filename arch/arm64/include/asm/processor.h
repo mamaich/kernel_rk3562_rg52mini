@@ -134,6 +134,8 @@ struct cpu_context {
 	unsigned long pc;
 };
 
+struct rg52_nce_slot;
+
 struct thread_struct {
 	struct cpu_context	cpu_context;	/* cpu context */
 
@@ -165,6 +167,16 @@ struct thread_struct {
 	u64			mte_ctrl;
 #endif
 	u64			sctlr_user;
+#if defined(CONFIG_COMPAT) && !defined(__GENKSYMS__)
+	/*
+	 * RG52: what this 64-bit thread keeps for its guest's 32-bit code (rg52_nce.c).
+	 * Last in thread_struct, which is last in task_struct: no other field moves, and
+	 * genksyms does not see it, so the exported symbols' CRCs stay as they were and
+	 * prebuilt modules still load (CONFIG_MODVERSIONS).
+	 */
+	struct rg52_nce_slot	*rg52_nce;
+	unsigned long		rg52_nce_flags;
+#endif
 };
 
 #define SCTLR_USER_MASK                                                        \

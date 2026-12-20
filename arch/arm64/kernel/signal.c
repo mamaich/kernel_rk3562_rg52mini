@@ -953,6 +953,13 @@ asmlinkage void do_notify_resume(struct pt_regs *regs,
 				rseq_handle_notify_resume(NULL, regs);
 			}
 
+#ifdef CONFIG_COMPAT
+			/* RG52: a kick or the budget's end that came while
+			 * TIF_NOTIFY_RESUME was cleared above */
+			if (test_thread_flag(TIF_NCE))
+				rg52_nce_recheck();
+#endif
+
 			if (thread_flags & _TIF_FOREIGN_FPSTATE)
 				fpsimd_restore_current_state();
 		}

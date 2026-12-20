@@ -984,6 +984,13 @@ void do_debug_exception(unsigned long addr_if_watchpoint, unsigned int esr,
 	if (user_mode(regs) && !is_ttbr0_addr(pc))
 		arm64_apply_bp_hardening();
 
+	/*
+	 * RG52: the exit a guest's breakpoint, single step or watchpoint makes reports this ESR;
+	 * send_user_sigtrap does not set it (rg52_nce.c)
+	 */
+	if (test_thread_flag(TIF_NCE) && user_mode(regs))
+		current->thread.fault_code = esr;
+
 	if (inf->fn(addr_if_watchpoint, esr, regs)) {
 		arm64_notify_die(inf->name, regs, inf->sig, inf->code, pc, esr);
 	}

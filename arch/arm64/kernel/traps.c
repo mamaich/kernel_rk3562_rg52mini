@@ -412,6 +412,14 @@ void arm64_notify_segfault(unsigned long addr)
 
 void do_undefinstr(struct pt_regs *regs)
 {
+	/*
+	 * RG52: the exit a guest's undefined instruction makes reports ESR 0 (EC "unknown", as
+	 * the CPU gives it), the breakpoint ones below too: send_user_sigtrap does not set it,
+	 * so their exit carried the thread's last fault's (rg52_nce.c)
+	 */
+	if (test_thread_flag(TIF_NCE))
+		current->thread.fault_code = 0;
+
 	/* check for AArch32 breakpoint instructions */
 	if (!aarch32_break_handler(regs))
 		return;

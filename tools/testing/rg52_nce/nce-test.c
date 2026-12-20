@@ -14,6 +14,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -292,6 +293,91 @@ static void test_slots(void) {
     }
 }
 
+// a thread that kicks itself before it ever ran a guest: its first run ends at once
+static void* first_kick(void* arg) {
+    struct guest g = {0};
+    prctl(PR_RG52_NCE_KICK, gettid(), 0, 0, 0);
+    g.run.cpsr = 0x10;
+    g.run.budget_ns = 1000000;
+    *(long*)arg = go(&g, CODE + 0x0c0);
+    return NULL;
+}
+
+static void test_first_kick(void) {
+    pthread_t t;
+    long e = 0;
+    pthread_create(&t, NULL, first_kick, &e);
+    pthread_join(t, NULL);
+    CHECK(e == EXIT_KICK, "kick before the first run: exit %ld (%s)", e, exit_name(e));
+}
+
+// more threads than the old table's 16 slots, all with a guest running at the same time
+#define MANY 24
+static pthread_barrier_t many_barrier;
+static void* many_run(void* arg) {
+    struct guest g = {0};
+    g.run.cpsr = 0x10;
+    g.run.budget_ns = 20000000;
+    pthread_barrier_wait(&many_barrier);
+    *(long*)arg = go(&g, CODE + 0x0c0);
+    return NULL;
+}
+
+static void test_many(void) {
+    pthread_t t[MANY];
+    long e[MANY];
+    int bad = 0;
+    pthread_barrier_init(&many_barrier, NULL, MANY);
+    for (int i = 0; i < MANY; i++) pthread_create(&t[i], NULL, many_run, &e[i]);
+    for (int i = 0; i < MANY; i++) {
+        pthread_join(t[i], NULL);
+        if (e[i] != EXIT_BUDGET) {
+            if (!bad++) printf("  thread %d: exit %ld errno %d\n", i, e[i], errno);
+        }
+    }
+    pthread_barrier_destroy(&many_barrier);
+    CHECK(!bad, "%d of %d threads at once did not run (exit not BUDGET)", bad, MANY);
+}
+
+// fork and exec from a thread that has run a guest: the child starts with nothing of it
+static void test_fork_exec(const char* self) {
+    struct guest g = {0};
+    g.run.cpsr = 0x10;
+    g.run.r[0] = 1;
+    g.run.r[1] = 2;
+    long e = go(&g, CODE);
+    CHECK(e == EXIT_SVC, "before the fork: exit %ld", e);
+    pid_t c = fork();
+    if (c == 0) {
+        // a guest of its own in the child, then the parent's runs on in the parent
+        struct guest h = {0};
+        h.run.cpsr = 0x10;
+        h.run.r[0] = 3;
+        h.run.r[1] = 4;
+        long f = go(&h, CODE);
+        _exit(f == EXIT_SVC && h.run.r[0] == 7 ? 0 : 3);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child: status %#x", st);
+    g.run.r[0] = 5;
+    g.run.r[1] = 6;
+    e = go(&g, CODE);
+    CHECK(e == EXIT_SVC && g.run.r[0] == 11, "after the fork: exit %ld r0 %u", e, g.run.r[0]);
+    c = fork();
+    if (c == 0) {
+        struct guest h = {0};
+        h.run.cpsr = 0x10;
+        h.run.r[0] = 1;
+        h.run.r[1] = 1;
+        go(&h, CODE);
+        execl(self, self, "exec-child", (char*)NULL);
+        _exit(4);
+    }
+    waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "exec child: status %#x", st);
+}
+
 struct stress {
     int id;
     int seconds;
@@ -409,6 +495,9 @@ static void test_v2(void) {
     dump("bkpt eq (run2)", e, &g);
     CHECK(e == EXIT_OTHER && g.run.exit_value == 5, "exit %ld value %u", e, g.run.exit_value);
     CHECK(g.run.r[15] == CODE + 0x344, "pc %#x", g.run.r[15]);
+    // (bits 63-32: arm64_notify_die() takes the ESR as an int, so a BKPT's comes sign-extended)
+    CHECK(((g.run.esr >> 26) & 0x3f) == 0x38, "breakpoint's ESR %#llx, EC %#llx (BKPT32 is 0x38)",
+          (unsigned long long)g.run.esr, (unsigned long long)((g.run.esr >> 26) & 0x3f));
     CHECK(g.run.bkpt_passed == 0, "passed %u", g.run.bkpt_passed);
     memset(&g, 0, sizeof(g));
     g.run.cpsr = 0x10;
@@ -445,6 +534,11 @@ int main(int argc, char** argv) {
     }
     memcpy(code, guest_bin, guest_bin_len);
     __builtin___clear_cache((char*)code, (char*)code + guest_bin_len);
+    if (argc > 1 && !strcmp(argv[1], "exec-child")) {
+        // (run by test_fork_exec: a guest in the program an exec started)
+        test_svc();
+        return failures ? 5 : 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "stress")) {
         stress(argc > 2 ? atoi(argv[2]) : 8, argc > 3 ? atoi(argv[3]) : 5);
     } else {
@@ -457,7 +551,10 @@ int main(int argc, char** argv) {
         test_undef();
         test_signal();
         test_kick();
+        test_first_kick();
         test_slots();
+        test_many();
+        test_fork_exec("/proc/self/exe");
         if (v >= 2) test_v2();
         printf("stress, 8 threads for 3 s:\n");
         stress(8, 3);

@@ -417,6 +417,8 @@ static void flush_tagged_addr_state(void)
 
 void flush_thread(void)
 {
+	/* RG52: no guest, and nothing kept for one, across an exec (rg52_nce.c) */
+	rg52_nce_exec();
 	fpsimd_flush_thread();
 	tls_thread_flush();
 	flush_ptrace_hw_breakpoint(current);
@@ -519,6 +521,9 @@ int copy_thread(unsigned long clone_flags, unsigned long stack_start,
 	}
 	p->thread.cpu_context.pc = (unsigned long)ret_from_fork;
 	p->thread.cpu_context.sp = (unsigned long)childregs;
+
+	/* RG52: a new thread has no guest, and nothing kept for one (rg52_nce.c) */
+	rg52_nce_fork(p);
 
 	ptrace_hw_copy_thread(p);
 

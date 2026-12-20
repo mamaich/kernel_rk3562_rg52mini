@@ -73,7 +73,10 @@ long rg52_nce_prctl(int option, unsigned long arg2, unsigned long arg3,
 void rg52_nce_svc(struct pt_regs *regs, unsigned long esr);
 bool rg52_nce_signal(int signo, unsigned long far);
 void rg52_nce_resume(struct pt_regs *regs);
+void rg52_nce_recheck(void);
 void rg52_nce_release(struct task_struct *task);
+void rg52_nce_fork(struct task_struct *p);
+void rg52_nce_exec(void);
 #else
 static inline long rg52_nce_prctl(int option, unsigned long arg2, unsigned long arg3,
 				  unsigned long arg4, unsigned long arg5)
@@ -81,6 +84,8 @@ static inline long rg52_nce_prctl(int option, unsigned long arg2, unsigned long 
 	return -EINVAL;
 }
 static inline void rg52_nce_release(struct task_struct *task) { }
+static inline void rg52_nce_fork(struct task_struct *p) { }
+static inline void rg52_nce_exec(void) { }
 #endif
 #endif /* __KERNEL__ */
 
