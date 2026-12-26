@@ -87,6 +87,9 @@
 #include <linux/uaccess.h>
 #include <asm/tlb.h>
 #include <asm/tlbflush.h>
+#ifdef CONFIG_ARM64
+#include <asm/rg52_nce.h>
+#endif
 
 #include "pgalloc-track.h"
 #include "internal.h"
@@ -3410,6 +3413,11 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 
+#ifdef CONFIG_ARM64
+	/* RG52: a write into a page the NCE write watch armed (arch/arm64/kernel/rg52_nce.c) */
+	rg52_nce_watch_pte(vma->vm_mm, vmf->address);
+#endif
+
 	if (userfaultfd_pte_wp(vma, *vmf->pte)) {
 		pte_unmap_unlock(vmf->pte, vmf->ptl);
 		if (vmf->flags & FAULT_FLAG_SPECULATIVE)
@@ -4197,6 +4205,10 @@ void do_set_pte(struct vm_fault *vmf, struct page *page, unsigned long addr)
 		inc_mm_counter_fast(vma->vm_mm, mm_counter_file(page));
 		page_add_file_rmap(page, false);
 	}
+#ifdef CONFIG_ARM64
+	/* RG52: an entry put in, maybe writable (arch/arm64/kernel/rg52_nce.c) */
+	rg52_nce_watch_pte(vma->vm_mm, addr);
+#endif
 	set_pte_at(vma->vm_mm, addr, vmf->pte, entry);
 }
 

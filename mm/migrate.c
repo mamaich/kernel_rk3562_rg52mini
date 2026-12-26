@@ -51,6 +51,9 @@
 #include <linux/oom.h>
 
 #include <asm/tlbflush.h>
+#ifdef CONFIG_ARM64
+#include <asm/rg52_nce.h>
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/migrate.h>
@@ -245,6 +248,10 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
 		} else
 #endif
 		{
+#ifdef CONFIG_ARM64
+			/* RG52: the entry back, maybe writable (arch/arm64/kernel/rg52_nce.c) */
+			rg52_nce_watch_pte(vma->vm_mm, pvmw.address);
+#endif
 			set_pte_at(vma->vm_mm, pvmw.address, pvmw.pte, pte);
 
 			if (PageAnon(new))

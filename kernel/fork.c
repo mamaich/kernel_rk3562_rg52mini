@@ -103,6 +103,9 @@
 #include <asm/mmu_context.h>
 #include <asm/cacheflush.h>
 #include <asm/tlbflush.h>
+#ifdef CONFIG_ARM64
+#include <asm/rg52_nce.h>
+#endif
 
 #include <trace/events/sched.h>
 
@@ -1138,6 +1141,10 @@ static inline void __mmput(struct mm_struct *mm)
 {
 	VM_BUG_ON(atomic_read(&mm->mm_users));
 
+#ifdef CONFIG_ARM64
+	/* RG52: the NCE write watch of this address space ends (arch/arm64/kernel/rg52_nce.c) */
+	rg52_nce_watch_mm_gone(mm);
+#endif
 	uprobe_clear_state(mm);
 	exit_aio(mm);
 	ksm_exit(mm);

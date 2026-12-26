@@ -41,7 +41,10 @@
 #include <linux/hrtimer.h>
 #include <linux/init.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/perf_event.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -49,11 +52,15 @@
 #include <linux/slab.h>
 #include <linux/tracehook.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include <linux/xarray.h>
 
 #include <asm/cpufeature.h>
+#include <asm/pgtable.h>
 #include <asm/ptrace.h>
 #include <asm/rg52_nce.h>
 #include <asm/sysreg.h>
+#include <asm/tlbflush.h>
 
 /* bits of thread.rg52_nce_flags: a kick needs no slot (one before the first run is kept) */
 #define NCE_BUDGET_OVER	0
@@ -373,10 +380,225 @@ static long nce_kick(pid_t tid)
 	return ret;
 }
 
+/*
+ * The write watch (PR_RG52_NCE_WATCH, see asm/rg52_nce.h).
+ *
+ * What it is for: azahar-nano keeps pages the GPU caches surfaces of "open for direct writes"
+ * (the game writes them straight, with no stop) and used to compare each of them with a copy at
+ * every GPU command; with the watch it compares only those whose bit is set.
+ *
+ * The page's entry goes read-only as fork makes a copy-on-write entry (ptep_set_wrprotect; on a
+ * CPU with hardware dirty bits the hardware then no longer writes it either). The next write
+ * faults into do_wp_page, which reuses the page and makes the entry writable and dirty. A shared
+ * mapping of memory with no write notification (shmem: a memfd) makes its entries writable
+ * wherever it makes them: so every place that may give an armed page a writable entry calls
+ * rg52_nce_watch_pte (do_wp_page, do_set_pte for faults and fault-around, change_pte_range for
+ * mprotect, remove_migration_pte), which sets the page's bit. Between them they keep it true that
+ * an armed page whose bit is clear has no writable entry in this process: a page that had none
+ * when armed needs nothing more. (A write that was on its way while the page was armed, on an
+ * entry still writable, may land unseen: the caller compares the page once after arming.)
+ */
+struct rg52_nce_watch {
+	struct mm_struct *mm;
+	struct page *bitmap_page;	/* pinned */
+	unsigned long *bitmap;
+	struct xarray pages;		/* page number -> xa_mk_value(bit) */
+};
+
+static struct rg52_nce_watch __rcu *nce_watch;
+static DEFINE_MUTEX(nce_watch_lock);
+struct mm_struct *rg52_nce_watch_mm;
+
+#define NCE_WATCH_BITS	(PAGE_SIZE * BITS_PER_BYTE)
+
+/* (unpublished: once the faults that may still look at it are done) */
+static void nce_watch_free(struct rg52_nce_watch *w)
+{
+	synchronize_rcu();
+	xa_destroy(&w->pages);
+	unpin_user_page(w->bitmap_page);
+	kfree(w);
+}
+
+/* The watch's end */
+static void nce_watch_end(struct mm_struct *mm)
+{
+	struct rg52_nce_watch *w;
+
+	mutex_lock(&nce_watch_lock);
+	w = rcu_dereference_protected(nce_watch, lockdep_is_held(&nce_watch_lock));
+	if (!w || w->mm != mm) {
+		mutex_unlock(&nce_watch_lock);
+		return;
+	}
+	WRITE_ONCE(rg52_nce_watch_mm, NULL);
+	RCU_INIT_POINTER(nce_watch, NULL);
+	mutex_unlock(&nce_watch_lock);
+	nce_watch_free(w);
+}
+
+/* __mmput: the address space is gone (the process ended or exec'd) */
+void rg52_nce_watch_mm_gone(struct mm_struct *mm)
+{
+	if (unlikely(READ_ONCE(rg52_nce_watch_mm) == mm))
+		nce_watch_end(mm);
+}
+
+/* rg52_nce_watch_pte (rg52_nce_watch_mm == mm, the page table entry's lock held): its bit */
+void rg52_nce_watch_fault(struct mm_struct *mm, unsigned long addr)
+{
+	struct rg52_nce_watch *w;
+	void *entry;
+
+	rcu_read_lock();
+	w = rcu_dereference(nce_watch);
+	if (w && w->mm == mm) {
+		entry = xa_load(&w->pages, addr >> PAGE_SHIFT);
+		if (xa_is_value(entry))
+			set_bit(xa_to_value(entry), w->bitmap);
+	}
+	rcu_read_unlock();
+}
+
+static long nce_watch_start(unsigned long bitmap)
+{
+	struct mm_struct *mm = current->mm;
+	struct rg52_nce_watch *w, *old;
+	struct page *page;
+	int pinned;
+
+	if (!mm || (bitmap & ~PAGE_MASK))
+		return -EINVAL;
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	pinned = pin_user_pages_fast(bitmap, 1, FOLL_WRITE | FOLL_LONGTERM, &page);
+	if (pinned != 1) {
+		kfree(w);
+		return pinned < 0 ? pinned : -EFAULT;
+	}
+	w->mm = mm;
+	w->bitmap_page = page;
+	w->bitmap = page_address(page);
+	xa_init(&w->pages);
+
+	mutex_lock(&nce_watch_lock);
+	old = rcu_dereference_protected(nce_watch, lockdep_is_held(&nce_watch_lock));
+	if (old && old->mm != mm) {
+		mutex_unlock(&nce_watch_lock);
+		unpin_user_page(page);
+		kfree(w);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(nce_watch, w);
+	WRITE_ONCE(rg52_nce_watch_mm, mm);
+	mutex_unlock(&nce_watch_lock);
+	if (old)
+		nce_watch_free(old);
+	return 0;
+}
+
+/* One page's entry read-only (mmap_lock held for reading): whether there was one to change */
+static int nce_watch_protect(struct mm_struct *mm, unsigned long addr)
+{
+	struct vm_area_struct *vma = find_vma(mm, addr);
+	spinlock_t *ptl;
+	pte_t *ptep;
+	int done = 0;
+
+	if (!vma || addr < vma->vm_start || !(vma->vm_flags & VM_SHARED))
+		return 0;
+	/* (no entry: whatever puts one in sets the bit) */
+	if (follow_pte(mm, addr, &ptep, &ptl))
+		return 0;
+	if (pte_write(*ptep)) {
+		ptep_set_wrprotect(mm, addr, ptep);
+		done = 1;
+	}
+	pte_unmap_unlock(ptep, ptl);
+	if (done)
+		flush_tlb_page(vma, addr);
+	return done;
+}
+
+static long nce_watch_set(const struct rg52_nce_watch_page __user *list, unsigned long n)
+{
+	struct mm_struct *mm = current->mm;
+	struct rg52_nce_watch_page *pages;
+	struct rg52_nce_watch *w;
+	long ret = 0, armed = 0;
+	unsigned long i;
+
+	if (n > RG52_NCE_WATCH_MAX)
+		return -EINVAL;
+	if (n == 0)
+		return 0;
+	/* (copied first: no user access below while mmap_lock is held) */
+	pages = kvmalloc_array(n, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+	if (copy_from_user(pages, list, n * sizeof(*pages))) {
+		kvfree(pages);
+		return -EFAULT;
+	}
+
+	/* (the lock keeps the watch from ending meanwhile) */
+	mutex_lock(&nce_watch_lock);
+	w = rcu_dereference_protected(nce_watch, lockdep_is_held(&nce_watch_lock));
+	if (!w || w->mm != mm) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* The pages' bits first, so that a write after its entry turns read-only finds its bit */
+	for (i = 0; i < n; i++) {
+		const unsigned long index = pages[i].addr >> PAGE_SHIFT;
+
+		if (pages[i].bit >= NCE_WATCH_BITS) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (!pages[i].on) {
+			xa_erase(&w->pages, index);
+			continue;
+		}
+		ret = xa_err(xa_store(&w->pages, index, xa_mk_value(pages[i].bit), GFP_KERNEL));
+		if (ret)
+			goto out;
+	}
+	mmap_read_lock(mm);
+	for (i = 0; i < n; i++) {
+		if (pages[i].on)
+			armed += nce_watch_protect(mm, pages[i].addr & PAGE_MASK);
+	}
+	mmap_read_unlock(mm);
+	ret = armed;
+out:
+	mutex_unlock(&nce_watch_lock);
+	kvfree(pages);
+	return ret;
+}
+
+static long nce_watch_op(unsigned long op, unsigned long arg3, unsigned long arg4)
+{
+	switch (op) {
+	case RG52_NCE_WATCH_START:
+		return nce_watch_start(arg3);
+	case RG52_NCE_WATCH_SET:
+		return nce_watch_set((const struct rg52_nce_watch_page __user *)arg3, arg4);
+	case RG52_NCE_WATCH_STOP:
+		if (current->mm)
+			nce_watch_end(current->mm);
+		return 0;
+	}
+	return -EINVAL;
+}
+
 long rg52_nce_prctl(int option, unsigned long arg2, unsigned long arg3,
 		    unsigned long arg4, unsigned long arg5)
 {
 	switch (option) {
+	case PR_RG52_NCE_WATCH:
+		return nce_watch_op(arg2, arg3, arg4);
 	case PR_RG52_NCE_VERSION:
 		return system_supports_32bit_el0() ? RG52_NCE_VERSION : -EINVAL;
 	case PR_RG52_NCE_RUN:

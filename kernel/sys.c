@@ -2727,6 +2727,7 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 	case PR_RG52_NCE_RUN:
 	case PR_RG52_NCE_KICK:
 	case PR_RG52_NCE_RUN2:
+	case PR_RG52_NCE_WATCH:
 		/* RG52: a guest's 32-bit code in a 64-bit thread (arch/arm64/kernel/rg52_nce.c) */
 		error = rg52_nce_prctl(option, arg2, arg3, arg4, arg5);
 		break;

@@ -10,6 +10,7 @@
 #include <asm/daifflags.h>
 #include <asm/debug-monitors.h>
 #include <asm/fpsimd.h>
+#include <asm/rg52_nce.h>
 #include <asm/syscall.h>
 #include <asm/thread_info.h>
 #include <asm/unistd.h>
@@ -25,6 +26,10 @@ static long do_ni_syscall(struct pt_regs *regs, int scno)
 		ret = compat_arm_syscall(regs, scno);
 		if (ret != -ENOSYS)
 			return ret;
+	} else if (scno == RG52_NCE_SYSCALL_NR) {
+		/* RG52: the NCE calls by their own number, when do_el0_svc did not take them */
+		return rg52_nce_prctl(regs->regs[0], regs->regs[1], regs->regs[2],
+				      regs->regs[3], regs->regs[4]);
 	}
 #endif
 
@@ -188,9 +193,43 @@ static inline void sve_user_discard(void)
 	sve_user_disable();
 }
 
+#ifdef CONFIG_COMPAT
+/*
+ * RG52: the NCE calls (rg52_nce.c) by their own number, made by a thread whose system calls
+ * nothing watches: what el0_svc_common does for such a call, without the table and prctl's
+ * way (every entry into the guest and so every stop of it comes through here)
+ */
+static void el0_svc_rg52_nce(struct pt_regs *regs)
+{
+	unsigned long flags;
+
+	regs->orig_x0 = regs->regs[0];
+	regs->syscallno = NO_SYSCALL;
+	cortex_a76_erratum_1463225_svc_handler();
+	local_daif_restore(DAIF_PROCCTX);
+	syscall_set_return_value(current, regs, 0,
+				 rg52_nce_prctl(regs->regs[0], regs->regs[1], regs->regs[2],
+						regs->regs[3], regs->regs[4]));
+	/* (as el0_svc_common: something may have begun watching meanwhile) */
+	local_daif_mask();
+	flags = current_thread_info()->flags;
+	if (!has_syscall_work(flags) && !(flags & _TIF_SINGLESTEP))
+		return;
+	local_daif_restore(DAIF_PROCCTX);
+	syscall_trace_exit(regs);
+}
+#endif
+
 void do_el0_svc(struct pt_regs *regs)
 {
 	sve_user_discard();
+#ifdef CONFIG_COMPAT
+	if (unlikely(regs->regs[8] == RG52_NCE_SYSCALL_NR) &&
+	    !(current_thread_info()->flags & (_TIF_SYSCALL_WORK | _TIF_MTE_ASYNC_FAULT))) {
+		el0_svc_rg52_nce(regs);
+		return;
+	}
+#endif
 	el0_svc_common(regs, regs->regs[8], __NR_syscalls, sys_call_table);
 }
 

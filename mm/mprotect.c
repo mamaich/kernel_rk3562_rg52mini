@@ -33,6 +33,9 @@
 #include <asm/cacheflush.h>
 #include <asm/mmu_context.h>
 #include <asm/tlbflush.h>
+#ifdef CONFIG_ARM64
+#include <asm/rg52_nce.h>
+#endif
 
 #include "internal.h"
 
@@ -138,6 +141,11 @@ static unsigned long change_pte_range(struct vm_area_struct *vma, pmd_t *pmd,
 					 !(vma->vm_flags & VM_SOFTDIRTY))) {
 				ptent = pte_mkwrite(ptent);
 			}
+#ifdef CONFIG_ARM64
+			/* RG52: made writable (arch/arm64/kernel/rg52_nce.c) */
+			if (pte_write(ptent) && !pte_write(oldpte))
+				rg52_nce_watch_pte(vma->vm_mm, addr);
+#endif
 			ptep_modify_prot_commit(vma, addr, pte, oldpte, ptent);
 			pages++;
 		} else if (is_swap_pte(oldpte)) {
